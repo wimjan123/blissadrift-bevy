@@ -28,6 +28,10 @@ use core::{future::Future, mem};
 use std::sync::{Mutex, PoisonError};
 use wgpu::{PipelineCompilationOptions, VertexBufferLayout as RawVertexBufferLayout};
 
+// BlissaDrift: persist Vulkan pipelines across Modal game processes (#1406).
+mod disk;
+use disk::DiskPipelineCache;
+
 /// A pipeline defining the data layout and shader logic for a specific GPU task.
 ///
 /// Used to store a heterogenous collection of render and compute pipelines together.
@@ -220,6 +224,7 @@ pub struct PipelineCache {
     layout_cache: Arc<Mutex<LayoutCache>>,
     bindgroup_layout_cache: Arc<Mutex<BindGroupLayoutCache>>,
     shader_cache: Arc<Mutex<ShaderCache<WgpuShaderModule, RenderDevice>>>,
+    disk: Option<DiskPipelineCache>,
     device: RenderDevice,
     pipelines: Vec<CachedPipeline>,
     waiting_pipelines: HashSet<CachedPipelineId>,
@@ -275,6 +280,7 @@ impl PipelineCache {
 
         Self {
             shader_cache: Arc::new(Mutex::new(ShaderCache::new(device.clone(), load_module))),
+            disk: DiskPipelineCache::load(device.wgpu_device()),
             device,
             layout_cache: default(),
             bindgroup_layout_cache: default(),
@@ -539,6 +545,7 @@ impl PipelineCache {
         descriptor: RenderPipelineDescriptor,
     ) -> CachedPipelineState {
         let device = self.device.clone();
+        let disk_cache = self.disk.as_ref().map(DiskPipelineCache::handle);
         let shader_cache = self.shader_cache.clone();
         let layout_cache = self.layout_cache.clone();
         let mut bindgroup_layout_cache = self.bindgroup_layout_cache.lock().unwrap();
@@ -644,7 +651,7 @@ impl PipelineCache {
                             },
                         },
                     ),
-                    cache: None,
+                    cache: disk_cache.as_ref(),
                 };
 
                 Ok(Pipeline::RenderPipeline(
@@ -661,6 +668,7 @@ impl PipelineCache {
         descriptor: ComputePipelineDescriptor,
     ) -> CachedPipelineState {
         let device = self.device.clone();
+        let disk_cache = self.disk.as_ref().map(DiskPipelineCache::handle);
         let shader_cache = self.shader_cache.clone();
         let layout_cache = self.layout_cache.clone();
         let mut bindgroup_layout_cache = self.bindgroup_layout_cache.lock().unwrap();
@@ -706,7 +714,7 @@ impl PipelineCache {
                         zero_initialize_workgroup_memory: descriptor
                             .zero_initialize_workgroup_memory,
                     },
-                    cache: None,
+                    cache: disk_cache.as_ref(),
                 };
 
                 Ok(Pipeline::ComputePipeline(
@@ -723,6 +731,7 @@ impl PipelineCache {
         descriptor: MeshPipelineDescriptor,
     ) -> CachedPipelineState {
         let device = self.device.clone();
+        let disk_cache = self.disk.as_ref().map(DiskPipelineCache::handle);
         let shader_cache = self.shader_cache.clone();
         let layout_cache = self.layout_cache.clone();
         let mut bindgroup_layout_cache = self.bindgroup_layout_cache.lock().unwrap();
@@ -844,7 +853,7 @@ impl PipelineCache {
                             },
                         },
                     ),
-                    cache: None,
+                    cache: disk_cache.as_ref(),
                 };
 
                 Ok(Pipeline::MeshPipeline(
@@ -878,9 +887,17 @@ impl PipelineCache {
 
         for id in waiting_pipelines {
             self.process_pipeline(&mut pipelines[id], id);
+            if matches!(pipelines[id].state, CachedPipelineState::Ok(_))
+                && let Some(cache) = &mut self.disk
+            {
+                cache.changed();
+            }
         }
 
         self.pipelines = pipelines;
+        if let Some(cache) = &mut self.disk {
+            cache.save_if_quiet();
+        }
     }
 
     fn process_pipeline(&mut self, cached_pipeline: &mut CachedPipeline, id: usize) {
