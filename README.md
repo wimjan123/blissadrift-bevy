@@ -43,6 +43,7 @@ All patches are marked with `// BlissaDrift:` in the source.
   - Add `AssetServer::is_path_in_use` for live asset reload diagnostics.
   - Fix `WorldInstanceSpawner` crash when reloading nested `WorldAssetRoot` children whose parent was already despawned (`forget_instances_without_parent`).
   - Add `AnimationPlayer::hold_targets` to hold the last target pose while animation clocks continue.
+  - Skin with up to 8 joint influences per vertex: load glTF `JOINTS_1`/`WEIGHTS_1` into `Mesh::ATTRIBUTE_JOINT_INDEX_1`/`ATTRIBUTE_JOINT_WEIGHT_1`, normalize the weights of both sets together to sum 1, include the second set in dynamic skinned bounds, and blend it in a `SKINNED_8` variant of the forward, prepass, shadow and motion-vector shaders.
 
 ## License
 

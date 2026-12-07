@@ -42,7 +42,16 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
 
     let mesh_world_from_local = mesh_functions::get_world_from_local(vertex_no_morph.instance_index);
 
-@if(SKINNED)
+// BlissaDrift: Use vertex_no_morph.instance_index in both variants for wgpu#2416.
+@if(SKINNED_8)
+    var world_from_local = skinning::skin_model_8(
+        vertex.joint_indices,
+        vertex.joint_weights,
+        vertex.joint_indices_1,
+        vertex.joint_weights_1,
+        vertex_no_morph.instance_index
+    );
+@elif(SKINNED)
     // Use vertex_no_morph.instance_index instead of vertex.instance_index to work around a wgpu dx12 bug.
     // See https://github.com/gfx-rs/naga/issues/2416 .
     var world_from_local = skinning::skin_model(

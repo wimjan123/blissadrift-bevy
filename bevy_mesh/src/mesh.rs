@@ -402,9 +402,19 @@ impl Mesh {
     pub const ATTRIBUTE_JOINT_INDEX: MeshVertexAttribute =
         MeshVertexAttribute::new("Vertex_JointIndex", 7, VertexFormat::Uint16x4);
 
+    // BlissaDrift: Keep the optional second set in separate vertex attributes.
+    /// Additional per-vertex joint transform weights in `Float32x4` format.
+    pub const ATTRIBUTE_JOINT_WEIGHT_1: MeshVertexAttribute =
+        MeshVertexAttribute::new("Vertex_JointWeight_1", 8, VertexFormat::Float32x4);
+
+    /// Additional per-vertex joint transform indices in `Uint16x4` format.
+    pub const ATTRIBUTE_JOINT_INDEX_1: MeshVertexAttribute =
+        MeshVertexAttribute::new("Vertex_JointIndex_1", 9, VertexFormat::Uint16x4);
+
     /// The first index that can be used for custom vertex attributes.
     /// Only the attributes with an index below this are used by Bevy.
-    pub const FIRST_AVAILABLE_CUSTOM_ATTRIBUTE: u64 = 8;
+    // BlissaDrift: Indices 8 and 9 hold the second joint set.
+    pub const FIRST_AVAILABLE_CUSTOM_ATTRIBUTE: u64 = 10;
 
     /// Construct a new mesh. You need to provide a [`PrimitiveTopology`] so that the
     /// renderer knows how to treat the vertex data. Most of the time this will be
@@ -2602,26 +2612,29 @@ impl Mesh {
             .expect(MESH_EXTRACTED_ERROR);
     }
 
-    /// Normalize joint weights so they sum to 1.
+    // BlissaDrift: Normalize both sets together, before any weight quantization.
+    /// Normalize the floating-point joint weights across both sets so they sum to 1 per vertex.
     pub fn try_normalize_joint_weights(&mut self) -> Result<(), MeshAccessError> {
-        if let Some(VertexAttributeValues::Float32x4(joints)) =
-            self.try_attribute_mut_option(Self::ATTRIBUTE_JOINT_WEIGHT)?
-        {
-            for weights in joints.iter_mut() {
-                // force negative weights to zero
-                weights.iter_mut().for_each(|w| *w = w.max(0.0));
+        let [primary, secondary] = self.try_disjoint_attributes_mut([
+            &Self::ATTRIBUTE_JOINT_WEIGHT.id,
+            &Self::ATTRIBUTE_JOINT_WEIGHT_1.id,
+        ])?;
+        let Some((_, VertexAttributeValues::Float32x4(primary))) = primary else {
+            return Ok(());
+        };
 
-                let sum: f32 = weights.iter().sum();
-                if sum == 0.0 {
-                    // all-zero weights are invalid
-                    weights[0] = 1.0;
-                } else {
-                    let recip = sum.recip();
-                    for weight in weights.iter_mut() {
-                        *weight *= recip;
-                    }
-                }
+        let remaining = if let Some((_, VertexAttributeValues::Float32x4(secondary))) = secondary {
+            let paired_count = primary.len().min(secondary.len());
+            let (paired, remaining) = primary.split_at_mut(paired_count);
+            for (weights, extra_weights) in paired.iter_mut().zip(secondary) {
+                normalize_joint_weight_sets(weights, extra_weights);
             }
+            remaining
+        } else {
+            primary.as_mut_slice()
+        };
+        for weights in remaining {
+            normalize_joint_weight_sets(weights, &mut []);
         }
 
         Ok(())
@@ -3121,6 +3134,27 @@ pub struct MeshDeserializer {
     custom_vertex_attributes: HashMap<Box<str>, MeshVertexAttribute>,
 }
 
+// BlissaDrift: A vertex with no positive weights falls back to its first joint.
+fn normalize_joint_weight_sets(weights: &mut [f32; 4], extra_weights: &mut [f32]) {
+    let sum: f32 = weights
+        .iter_mut()
+        .chain(extra_weights.iter_mut())
+        .map(|weight| {
+            *weight = weight.max(0.0);
+            *weight
+        })
+        .sum();
+
+    if sum == 0.0 {
+        weights[0] = 1.0;
+    } else {
+        let recip = sum.recip();
+        for weight in weights.iter_mut().chain(extra_weights) {
+            *weight *= recip;
+        }
+    }
+}
+
 #[cfg(feature = "serialize")]
 impl Default for MeshDeserializer {
     fn default() -> Self {
@@ -3135,6 +3169,9 @@ impl Default for MeshDeserializer {
             Mesh::ATTRIBUTE_COLOR,
             Mesh::ATTRIBUTE_JOINT_WEIGHT,
             Mesh::ATTRIBUTE_JOINT_INDEX,
+            // BlissaDrift: Deserialize both optional skinning attributes.
+            Mesh::ATTRIBUTE_JOINT_WEIGHT_1,
+            Mesh::ATTRIBUTE_JOINT_INDEX_1,
         ];
         Self {
             custom_vertex_attributes: BUILTINS
@@ -3253,6 +3290,61 @@ mod tests {
     use bevy_math::{Vec2, Vec3, Vec3A, Vec4};
     use bevy_shape::{Aabb2d, Aabb3d, Triangle3d};
     use bevy_transform::components::Transform;
+
+    // BlissaDrift: Cover combined normalization, zero fallback, and four-weight meshes.
+    #[test]
+    fn normalize_joint_weights_spans_both_sets() {
+        let mut mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(
+            Mesh::ATTRIBUTE_JOINT_WEIGHT,
+            vec![[1.0, -2.0, 0.0, 0.0], [0.0; 4], [-1.0; 4]],
+        )
+        .with_inserted_attribute(
+            Mesh::ATTRIBUTE_JOINT_WEIGHT_1,
+            vec![[3.0, 0.0, 0.0, 0.0], [0.0, 2.0, 0.0, 0.0], [0.0; 4]],
+        );
+
+        mesh.normalize_joint_weights();
+
+        assert_eq!(
+            mesh.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT),
+            Some(&VertexAttributeValues::Float32x4(vec![
+                [0.25, 0.0, 0.0, 0.0],
+                [0.0; 4],
+                [1.0, 0.0, 0.0, 0.0],
+            ])),
+        );
+        assert_eq!(
+            mesh.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT_1),
+            Some(&VertexAttributeValues::Float32x4(vec![
+                [0.75, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0; 4],
+            ])),
+        );
+    }
+
+    #[test]
+    fn normalize_joint_weights_with_only_one_set() {
+        let mut mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, vec![[2.0, 6.0, 0.0, 0.0]]);
+
+        mesh.normalize_joint_weights();
+
+        assert_eq!(
+            mesh.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT),
+            Some(&VertexAttributeValues::Float32x4(vec![[
+                0.25, 0.75, 0.0, 0.0
+            ]])),
+        );
+        assert!(!mesh.contains_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT_1));
+    }
 
     // BlissaDrift: the packed vertex buffer interleaves the attributes per vertex, also for meshes that
     // span more than one packing chunk and when one attribute is shorter than the others (#504).

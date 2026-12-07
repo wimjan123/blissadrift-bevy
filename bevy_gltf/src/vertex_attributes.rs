@@ -317,6 +317,17 @@ pub fn convert_attribute(
             ConversionMode::JointWeight,
             false,
         )),
+        // BlissaDrift: Preserve up to eight skinning influences, using the same conversions.
+        gltf::Semantic::Joints(1) => Some((
+            Mesh::ATTRIBUTE_JOINT_INDEX_1,
+            ConversionMode::JointIndex,
+            false,
+        )),
+        gltf::Semantic::Weights(1) => Some((
+            Mesh::ATTRIBUTE_JOINT_WEIGHT_1,
+            ConversionMode::JointWeight,
+            false,
+        )),
         gltf::Semantic::Extras(name) => custom_vertex_attributes
             .get(name.as_str())
             .map(|attr| (*attr, ConversionMode::Any, false)),

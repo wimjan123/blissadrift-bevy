@@ -3346,6 +3346,15 @@ pub fn setup_morph_and_skinning_defs(
         shader_defs.push("SKINNED".into());
         vertex_attributes.push(Mesh::ATTRIBUTE_JOINT_INDEX.at_shader_location(offset));
         vertex_attributes.push(Mesh::ATTRIBUTE_JOINT_WEIGHT.at_shader_location(offset + 1));
+        // BlissaDrift: Use the wider shader only when both extra attributes are present.
+        if layout.0.contains(Mesh::ATTRIBUTE_JOINT_INDEX_1)
+            && layout.0.contains(Mesh::ATTRIBUTE_JOINT_WEIGHT_1)
+        {
+            shader_defs.push("SKINNED_8".into());
+            // Locations 8 and 9 are free in both forward and prepass layouts.
+            vertex_attributes.push(Mesh::ATTRIBUTE_JOINT_INDEX_1.at_shader_location(8));
+            vertex_attributes.push(Mesh::ATTRIBUTE_JOINT_WEIGHT_1.at_shader_location(9));
+        }
     };
 
     match (
