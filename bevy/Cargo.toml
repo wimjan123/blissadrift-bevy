@@ -441,6 +441,12 @@ zlib = ["bevy_internal/zlib"]
 zstd_c = ["bevy_internal/zstd_c"]
 zstd_rust = ["bevy_internal/zstd_rust"]
 
+# BlissaDrift: GPU comparison for the four- and eight-influence skinning paths.
+[[example]]
+name = "metahuman_skinning"
+path = "examples/metahuman_skinning.rs"
+required-features = ["default_app", "3d_bevy_render", "scene", "png"]
+
 [lib]
 name = "bevy"
 path = "src/lib.rs"

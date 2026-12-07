@@ -342,12 +342,19 @@ pub struct Influence {
     pub joint_weight: f32,
 }
 
+// BlissaDrift: Read an optional second set when generating skinned mesh bounds.
+#[derive(Clone, Copy, Debug, Default)]
+struct JointInfluenceSet<'a> {
+    indices: &'a [[u16; 4]],
+    weights: &'a [[f32; 4]],
+}
+
 /// Iterator over all vertex influences with non-zero weight.
 #[derive(Clone, Debug)]
 pub struct InfluenceIterator<'a> {
     vertex_count: usize,
-    joint_indices: &'a [[u16; 4]],
-    joint_weights: &'a [[f32; 4]],
+    sets: [JointInfluenceSet<'a>; 2],
+    influences_per_vertex: usize,
     vertex_index: usize,
     influence_index: usize,
 }
@@ -357,19 +364,31 @@ impl<'a> InfluenceIterator<'a> {
         let joint_indices = expect_attribute_uint16x4(mesh, Mesh::ATTRIBUTE_JOINT_INDEX)?;
         let joint_weights = expect_attribute_float32x4(mesh, Mesh::ATTRIBUTE_JOINT_WEIGHT)?;
 
+        let mut vertex_count = joint_indices.len().min(joint_weights.len());
+        let primary = JointInfluenceSet {
+            indices: joint_indices,
+            weights: joint_weights,
+        };
+        let (secondary, influences_per_vertex) = if mesh
+            .contains_attribute(Mesh::ATTRIBUTE_JOINT_INDEX_1)
+            && mesh.contains_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT_1)
+        {
+            let indices = expect_attribute_uint16x4(mesh, Mesh::ATTRIBUTE_JOINT_INDEX_1)?;
+            let weights = expect_attribute_float32x4(mesh, Mesh::ATTRIBUTE_JOINT_WEIGHT_1)?;
+            vertex_count = vertex_count.min(indices.len()).min(weights.len());
+            (JointInfluenceSet { indices, weights }, 8)
+        } else {
+            (JointInfluenceSet::default(), 4)
+        };
+
         Ok(InfluenceIterator {
-            vertex_count: joint_indices.len().min(joint_weights.len()),
-            joint_indices,
-            joint_weights,
+            vertex_count,
+            sets: [primary, secondary],
+            influences_per_vertex,
             vertex_index: 0,
             influence_index: 0,
         })
     }
-
-    // `Mesh` only supports four influences, so we can make this const for
-    // simplicity. If `Mesh` gains support for variable influences then this
-    // will become a variable.
-    const MAX_INFLUENCES: usize = 4;
 }
 
 impl Iterator for InfluenceIterator<'_> {
@@ -377,10 +396,10 @@ impl Iterator for InfluenceIterator<'_> {
 
     fn next(&mut self) -> Option<Influence> {
         loop {
-            assert!(self.influence_index <= Self::MAX_INFLUENCES);
+            assert!(self.influence_index <= self.influences_per_vertex);
             assert!(self.vertex_index <= self.vertex_count);
 
-            if self.influence_index >= Self::MAX_INFLUENCES {
+            if self.influence_index >= self.influences_per_vertex {
                 self.influence_index = 0;
                 self.vertex_index += 1;
             }
@@ -389,8 +408,10 @@ impl Iterator for InfluenceIterator<'_> {
                 return None;
             }
 
-            let joint_index = self.joint_indices[self.vertex_index][self.influence_index];
-            let joint_weight = self.joint_weights[self.vertex_index][self.influence_index];
+            let set = self.sets[self.influence_index / 4];
+            let slot = self.influence_index % 4;
+            let joint_index = set.indices[self.vertex_index][slot];
+            let joint_weight = set.weights[self.vertex_index][slot];
 
             self.influence_index += 1;
 

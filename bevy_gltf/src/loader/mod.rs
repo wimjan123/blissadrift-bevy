@@ -782,16 +782,19 @@ impl GltfLoader {
 
                     // Read vertex attributes
                     for (semantic, accessor) in primitive.attributes() {
-                        if [Semantic::Joints(0), Semantic::Weights(0)].contains(&semantic) {
+                        // BlissaDrift: Apply the same skin validation to both loaded sets.
+                        if matches!(semantic, Semantic::Joints(0 | 1) | Semantic::Weights(0 | 1)) {
                             if !gltf_mesh_on_skinned_nodes {
                                 warn!(
                                     "Ignoring attribute {:?} for skinned mesh {} used on non skinned nodes (NODE_SKINNED_MESH_WITHOUT_SKIN)",
-                                    semantic,
-                                    primitive_label
+                                    semantic, primitive_label
                                 );
                                 continue;
                             } else if gltf_mesh_on_non_skinned_nodes {
-                                error!("Skinned mesh {} used on both skinned and non skin nodes, this is likely to cause an error (NODE_SKINNED_MESH_WITHOUT_SKIN)", primitive_label);
+                                error!(
+                                    "Skinned mesh {} used on both skinned and non skin nodes, this is likely to cause an error (NODE_SKINNED_MESH_WITHOUT_SKIN)",
+                                    primitive_label
+                                );
                             }
                         }
                         match convert_attribute(
@@ -804,6 +807,18 @@ impl GltfLoader {
                             Ok((attribute, values)) => mesh.insert_attribute(attribute, values),
                             Err(err) => warn!("{}", err),
                         }
+                    }
+
+                    // BlissaDrift: Discard incomplete secondary sets before normalizing the
+                    // weights used by the renderer and the dynamic bounds.
+                    if gltf_mesh_on_skinned_nodes {
+                        if !mesh.contains_attribute(Mesh::ATTRIBUTE_JOINT_INDEX_1)
+                            || !mesh.contains_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT_1)
+                        {
+                            mesh.remove_attribute(Mesh::ATTRIBUTE_JOINT_INDEX_1);
+                            mesh.remove_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT_1);
+                        }
+                        mesh.normalize_joint_weights();
                     }
 
                     // Read vertex indices
@@ -2493,6 +2508,95 @@ mod test {
         });
         let load_state = asset_server.get_load_state(handle_id).unwrap();
         assert!(load_state.is_failed());
+    }
+
+    // BlissaDrift: Exercise both sets through the asset loader and the dynamic bounds.
+    #[test]
+    fn second_joint_set_is_loaded_and_normalized_only_on_skinned_nodes() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use bevy_mesh::{Mesh, VertexAttributeValues, skinning::JointIndex};
+        use serde_json::json;
+
+        let mut data = Vec::new();
+        for position in [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            data.extend(position.into_iter().flat_map(f32::to_le_bytes));
+        }
+        data.extend([0, 0, 0, 0].repeat(3)); // JOINTS_0 (u8)
+        data.extend([64, 0, 0, 0].repeat(3)); // WEIGHTS_0 (normalized u8)
+        data.extend([0, 0, 1, 0, 0, 0, 0, 0].repeat(3)); // JOINTS_1 (u16)
+        data.extend([0, 128, 0, 0].repeat(3)); // WEIGHTS_1 (normalized u8)
+
+        let attributes = json!({
+            "POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2, "JOINTS_1": 3, "WEIGHTS_1": 4
+        });
+        let document = json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 3] }],
+            "nodes": [
+                { "mesh": 0, "skin": 0, "children": [1, 2] }, {}, {}, { "mesh": 1 }
+            ],
+            "skins": [{ "joints": [1, 2] }],
+            "meshes": [
+                { "primitives": [{ "attributes": attributes }] },
+                { "primitives": [{ "attributes": attributes }] }
+            ],
+            "buffers": [{
+                "uri": format!("data:application/octet-stream;base64,{}", STANDARD.encode(&data)),
+                "byteLength": data.len()
+            }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": 36, "byteLength": 12 },
+                { "buffer": 0, "byteOffset": 48, "byteLength": 12 },
+                { "buffer": 0, "byteOffset": 60, "byteLength": 24 },
+                { "buffer": 0, "byteOffset": 84, "byteLength": 12 }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                    "min": [0, 0, 0], "max": [1, 1, 0] },
+                { "bufferView": 1, "componentType": 5121, "count": 3, "type": "VEC4" },
+                { "bufferView": 2, "componentType": 5121, "count": 3, "type": "VEC4",
+                    "normalized": true },
+                { "bufferView": 3, "componentType": 5123, "count": 3, "type": "VEC4" },
+                { "bufferView": 4, "componentType": 5121, "count": 3, "type": "VEC4",
+                    "normalized": true }
+            ]
+        });
+        let path = "influences.gltf";
+        let app = load_gltf_into_app(path, &document.to_string());
+        let asset_server = app.world().resource::<AssetServer>();
+        let meshes = app.world().resource::<Assets<Mesh>>();
+        let loaded_mesh = |mesh| {
+            let handle = asset_server
+                .load(GltfAssetLabel::Primitive { mesh, primitive: 0 }.from_asset(path));
+            meshes.get(&handle).unwrap()
+        };
+        let skinned = loaded_mesh(0);
+        assert!(matches!(
+            skinned.attribute(Mesh::ATTRIBUTE_JOINT_INDEX_1),
+            Some(VertexAttributeValues::Uint16x4(indices)) if indices == &[[0, 1, 0, 0]; 3]
+        ));
+        assert!(matches!(
+            skinned.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT),
+            Some(VertexAttributeValues::Float32x4(weights))
+                if weights.iter().all(|w| (w[0] - 1.0 / 3.0).abs() < 1e-6)
+        ));
+        assert!(matches!(
+            skinned.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT_1),
+            Some(VertexAttributeValues::Float32x4(weights))
+                if weights.iter().all(|w| (w[1] - 2.0 / 3.0).abs() < 1e-6)
+        ));
+        assert_eq!(
+            skinned
+                .skinned_mesh_bounds()
+                .unwrap()
+                .aabb_index_to_joint_index,
+            [JointIndex(0), JointIndex(1)],
+        );
+        let unskinned = loaded_mesh(1);
+        assert!(!unskinned.contains_attribute(Mesh::ATTRIBUTE_JOINT_INDEX_1));
+        assert!(!unskinned.contains_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT_1));
     }
 
     #[test]

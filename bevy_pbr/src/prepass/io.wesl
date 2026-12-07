@@ -19,6 +19,11 @@ struct UncompressedVertex {
     @location(5) joint_indices: vec4<u32>,
     @if(SKINNED)
     @location(6) joint_weights: vec4<f32>,
+    // BlissaDrift: Extra vertex inputs are only present in the eight-influence variant.
+    @if(SKINNED_8)
+    @location(8) joint_indices_1: vec4<u32>,
+    @if(SKINNED_8)
+    @location(9) joint_weights_1: vec4<f32>,
 
     @if(VERTEX_COLORS)
     @location(7) color: vec4<f32>,
@@ -55,6 +60,11 @@ struct Vertex {
     @location(5) joint_indices: vec4<u32>,
     @if(SKINNED)
     @location(6) joint_weights: vec4<f32>,
+    // BlissaDrift: Extra vertex inputs are only present in the eight-influence variant.
+    @if(SKINNED_8)
+    @location(8) joint_indices_1: vec4<u32>,
+    @if(SKINNED_8)
+    @location(9) joint_weights_1: vec4<f32>,
 
     @if(VERTEX_COLORS)
     @location(7) color: vec4<f32>,
@@ -98,6 +108,11 @@ fn decompress_vertex(vertex_in: Vertex, instance_index: u32) -> UncompressedVert
 @if(SKINNED) {
     uncompressed_vertex.joint_indices = vertex_in.joint_indices;
     uncompressed_vertex.joint_weights = vertex_in.joint_weights;
+}
+// BlissaDrift: Forward the optional set through vertex decompression.
+@if(SKINNED_8) {
+    uncompressed_vertex.joint_indices_1 = vertex_in.joint_indices_1;
+    uncompressed_vertex.joint_weights_1 = vertex_in.joint_weights_1;
 }
 @if(MORPH_TARGETS)
     uncompressed_vertex.index = vertex_in.index;
