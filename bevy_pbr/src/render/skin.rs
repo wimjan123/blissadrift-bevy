@@ -1,4 +1,5 @@
 use core::mem::{self, size_of};
+use core::ops::Range;
 
 use bevy_asset::{prelude::AssetChanged, Assets};
 use bevy_camera::visibility::ViewVisibility;
@@ -7,7 +8,7 @@ use bevy_math::Mat4;
 use bevy_mesh::skinning::{SkinnedMesh, SkinnedMeshInverseBindposes};
 use bevy_render::render_resource::{Buffer, BufferDescriptor};
 use bevy_render::settings::WgpuLimits;
-use bevy_render::sync_world::{MainEntity, MainEntityHashMap};
+use bevy_render::sync_world::{MainEntity, MainEntityHashMap, MainEntityHashSet};
 use bevy_render::{
     batching::NoAutomaticBatching,
     render_resource::BufferUsages,
@@ -83,8 +84,16 @@ pub struct SkinUniforms {
     /// The GPU-side buffer that stores the joint matrices for skinned meshes in
     /// the previous frame.
     pub prev_buffer: Buffer,
+    // BlissaDrift: Allocation table and pending `prev_buffer` seeds.
+    allocations: SkinAllocations,
+}
+
+// BlissaDrift: Skin allocation table and pending `prev_buffer` seeds, kept separate
+// from GPU `Buffer` handles so allocation and `prev_buffer` seeding can be unit-tested
+// without a GPU device.
+struct SkinAllocations {
     /// The offset allocator that manages the placement of the joints within the
-    /// [`Self::current_buffer`].
+    /// [`SkinUniforms::current_buffer`].
     allocator: Allocator,
     /// Allocation information that we keep about each skin.
     skin_uniform_info: MainEntityHashMap<SkinUniformInfo>,
@@ -93,6 +102,37 @@ pub struct SkinUniforms {
     /// We use this as part of our heuristic to decide whether to use
     /// fine-grained change detection.
     total_joints: usize,
+    // BlissaDrift: Skins added or reallocated since the last `prepare_skins` upload;
+    // their slots in `prev_buffer` still hold zeros or stale data from a freed slot.
+    added_skins: MainEntityHashSet,
+}
+
+impl SkinAllocations {
+    fn new() -> Self {
+        Self {
+            allocator: Allocator::new(MAX_TOTAL_JOINTS),
+            skin_uniform_info: MainEntityHashMap::default(),
+            total_joints: 0,
+            added_skins: MainEntityHashSet::default(),
+        }
+    }
+
+    // BlissaDrift: Return `(byte_offset, joint_range)` slices in `current_staging_buffer`
+    // that must be seeded into `prev_buffer` for skins added or reallocated this frame.
+    fn take_prev_seed_ranges(&mut self, staging_len: usize) -> Vec<(u64, Range<usize>)> {
+        let mut ranges = Vec::with_capacity(self.added_skins.len());
+        for entity in self.added_skins.drain() {
+            let Some(info) = self.skin_uniform_info.get(&entity) else {
+                continue;
+            };
+            let start = info.offset() as usize;
+            let end = start + info.joints.len();
+            if start < end && end <= staging_len {
+                ranges.push(((start * size_of::<Mat4>()) as u64, start..end));
+            }
+        }
+        ranges
+    }
 }
 
 pub fn skin_uniforms_from_world(device: Res<RenderDevice>, mut commands: Commands) {
@@ -122,9 +162,7 @@ pub fn skin_uniforms_from_world(device: Res<RenderDevice>, mut commands: Command
         current_staging_buffer: vec![],
         current_buffer,
         prev_buffer,
-        allocator: Allocator::new(MAX_TOTAL_JOINTS),
-        skin_uniform_info: MainEntityHashMap::default(),
-        total_joints: 0,
+        allocations: SkinAllocations::new(),
     };
 
     commands.insert_resource(res);
@@ -133,21 +171,25 @@ pub fn skin_uniforms_from_world(device: Res<RenderDevice>, mut commands: Command
 impl SkinUniforms {
     /// Returns the current offset in joints of the skin in the buffer.
     pub fn skin_index(&self, skin: MainEntity) -> Option<u32> {
-        self.skin_uniform_info
+        self.allocations
+            .skin_uniform_info
             .get(&skin)
             .map(SkinUniformInfo::offset)
     }
 
     /// Returns the current offset in bytes of the skin in the buffer.
     pub fn skin_byte_offset(&self, skin: MainEntity) -> Option<SkinByteOffset> {
-        self.skin_uniform_info.get(&skin).map(|skin_uniform_info| {
-            SkinByteOffset::from_index(skin_uniform_info.offset() as usize)
-        })
+        self.allocations
+            .skin_uniform_info
+            .get(&skin)
+            .map(|skin_uniform_info| {
+                SkinByteOffset::from_index(skin_uniform_info.offset() as usize)
+            })
     }
 
     /// Returns an iterator over all skins in the scene.
     pub fn all_skins(&self) -> impl Iterator<Item = &MainEntity> {
-        self.skin_uniform_info.keys()
+        self.allocations.skin_uniform_info.keys()
     }
 }
 
@@ -181,6 +223,8 @@ pub fn prepare_skins(
     let uniform = uniform.into_inner();
 
     if uniform.current_staging_buffer.is_empty() {
+        // BlissaDrift: Clear any pending seed markers when nothing is staged.
+        uniform.allocations.added_skins.clear();
         return;
     }
 
@@ -192,6 +236,7 @@ pub fn prepare_skins(
     // if skins use uniform buffers on this platform.
     let needed_size = (uniform.current_staging_buffer.len() as u64 + MAX_JOINTS as u64)
         * size_of::<Mat4>() as u64;
+    let mut prev_buffer_seeded_all = false;
     if uniform.current_buffer.size() < needed_size {
         let mut new_size = uniform.current_buffer.size();
         while new_size < needed_size {
@@ -229,6 +274,7 @@ pub fn prepare_skins(
             0,
             bytemuck::must_cast_slice(&uniform.current_staging_buffer[..]),
         );
+        prev_buffer_seeded_all = true;
     }
 
     // Write the data from `uniform.current_staging_buffer` into
@@ -239,8 +285,24 @@ pub fn prepare_skins(
         bytemuck::must_cast_slice(&uniform.current_staging_buffer[..]),
     );
 
-    // We don't need to write `uniform.prev_buffer` because we already wrote it
-    // last frame, and the data should still be on the GPU.
+    // BlissaDrift: Existing skins already have last frame's joint matrices in
+    // `prev_buffer` after the swap, but newly added or reallocated skins would
+    // otherwise read zeros or stale data from a freed slot on their first visible
+    // frame and produce invalid motion vectors for motion blur and TAA.
+    if prev_buffer_seeded_all {
+        uniform.allocations.added_skins.clear();
+    } else {
+        for (byte_offset, range) in uniform
+            .allocations
+            .take_prev_seed_ranges(uniform.current_staging_buffer.len())
+        {
+            render_queue.write_buffer(
+                &uniform.prev_buffer,
+                byte_offset,
+                bytemuck::must_cast_slice(&uniform.current_staging_buffer[range]),
+            );
+        }
+    }
 }
 
 // Notes on implementation:
@@ -386,7 +448,11 @@ fn extract_joints_for_skin(
     }
 
     // Fetch information about the skin.
-    let Some(skin_uniform_info) = skin_uniforms.skin_uniform_info.get(&skin_entity) else {
+    let Some(skin_uniform_info) = skin_uniforms
+        .allocations
+        .skin_uniform_info
+        .get(&skin_entity)
+    else {
         return;
     };
     let Some(skinned_mesh_inverse_bindposes) =
@@ -421,8 +487,27 @@ fn add_skin(
     skinned_mesh_inverse_bindposes: &Assets<SkinnedMeshInverseBindposes>,
     joints: &Query<&GlobalTransform>,
 ) {
+    add_skin_to(
+        skinned_mesh_entity,
+        skinned_mesh,
+        &mut skin_uniforms.current_staging_buffer,
+        &mut skin_uniforms.allocations,
+        skinned_mesh_inverse_bindposes,
+        joints,
+    );
+}
+
+// BlissaDrift: Core skin allocation logic separated from GPU `Buffer` handles for testing.
+fn add_skin_to(
+    skinned_mesh_entity: MainEntity,
+    skinned_mesh: &SkinnedMesh,
+    current_staging_buffer: &mut Vec<Mat4>,
+    allocations: &mut SkinAllocations,
+    skinned_mesh_inverse_bindposes: &Assets<SkinnedMeshInverseBindposes>,
+    joints: &Query<&GlobalTransform>,
+) {
     // Allocate space for the joints.
-    let Some(allocation) = skin_uniforms.allocator.allocate(
+    let Some(allocation) = allocations.allocator.allocate(
         skinned_mesh
             .joints
             .len()
@@ -465,36 +550,45 @@ fn add_skin(
         // Write in the new joint matrix, growing the staging buffer if
         // necessary.
         let buffer_index = skin_uniform_info.offset() as usize + joint_index;
-        if skin_uniforms.current_staging_buffer.len() < buffer_index + 1 {
-            skin_uniforms
-                .current_staging_buffer
-                .resize(buffer_index + 1, Mat4::IDENTITY);
+        if current_staging_buffer.len() < buffer_index + 1 {
+            current_staging_buffer.resize(buffer_index + 1, Mat4::IDENTITY);
         }
-        skin_uniforms.current_staging_buffer[buffer_index] = joint_matrix;
+        current_staging_buffer[buffer_index] = joint_matrix;
     }
 
     // Record the number of joints.
-    skin_uniforms.total_joints += skinned_mesh.joints.len();
+    allocations.total_joints += skinned_mesh.joints.len();
 
-    skin_uniforms
+    allocations
         .skin_uniform_info
         .insert(skinned_mesh_entity, skin_uniform_info);
+
+    // BlissaDrift: Mark this skin so `prepare_skins` initializes its slot in
+    // `prev_buffer` on its first visible frame.
+    if !skinned_mesh.joints.is_empty() {
+        allocations.added_skins.insert(skinned_mesh_entity);
+    }
 }
 
 /// Deallocates a skin and removes it from the [`SkinUniforms`].
 fn remove_skin(skin_uniforms: &mut SkinUniforms, skinned_mesh_entity: MainEntity) {
-    let Some(old_skin_uniform_info) = skin_uniforms.skin_uniform_info.remove(&skinned_mesh_entity)
+    remove_skin_from(&mut skin_uniforms.allocations, skinned_mesh_entity);
+}
+
+fn remove_skin_from(allocations: &mut SkinAllocations, skinned_mesh_entity: MainEntity) {
+    // BlissaDrift: Drop any pending `prev_buffer` seed for a removed skin.
+    allocations.added_skins.remove(&skinned_mesh_entity);
+
+    let Some(old_skin_uniform_info) = allocations.skin_uniform_info.remove(&skinned_mesh_entity)
     else {
         return;
     };
 
     // Free the allocation.
-    skin_uniforms
-        .allocator
-        .free(old_skin_uniform_info.allocation);
+    allocations.allocator.free(old_skin_uniform_info.allocation);
 
     // Update the total number of joints.
-    skin_uniforms.total_joints -= old_skin_uniform_info.joints.len();
+    allocations.total_joints -= old_skin_uniform_info.joints.len();
 }
 
 // NOTE: The skinned joints uniform buffer has to be bound at a dynamic offset per
@@ -510,5 +604,221 @@ pub fn no_automatic_skin_batching(
 
     for entity in &query {
         commands.entity(entity).try_insert(NoAutomaticBatching);
+    }
+}
+
+// BlissaDrift: Regression tests for seeding `prev_buffer` on newly visible and reallocated skins.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_math::Vec3;
+
+    /// Simulates the GPU double-buffer swap, full `current_buffer` upload, and targeted
+    /// `prev_buffer` seeding performed by `prepare_skins` when buffers do not resize.
+    fn upload_frame(
+        staging: &[Mat4],
+        allocations: &mut SkinAllocations,
+        current_gpu: &mut Vec<Mat4>,
+        prev_gpu: &mut Vec<Mat4>,
+    ) {
+        mem::swap(current_gpu, prev_gpu);
+        current_gpu[..staging.len()].copy_from_slice(staging);
+        for (byte_offset, range) in allocations.take_prev_seed_ranges(staging.len()) {
+            let start = byte_offset as usize / size_of::<Mat4>();
+            assert_eq!(start, range.start);
+            prev_gpu[range.clone()].copy_from_slice(&staging[range]);
+        }
+    }
+
+    fn make_skin(
+        world: &mut World,
+        bindposes: &mut Assets<SkinnedMeshInverseBindposes>,
+        positions: &[Vec3],
+    ) -> (MainEntity, SkinnedMesh) {
+        let joints: Vec<Entity> = positions
+            .iter()
+            .map(|&p| world.spawn(GlobalTransform::from_translation(p)).id())
+            .collect();
+        let inv = bindposes.add(SkinnedMeshInverseBindposes::from(vec![
+            Mat4::IDENTITY;
+            positions.len()
+        ]));
+        let mesh_entity = MainEntity::from(world.spawn_empty().id());
+        (
+            mesh_entity,
+            SkinnedMesh {
+                inverse_bindposes: inv,
+                joints,
+            },
+        )
+    }
+
+    #[test]
+    fn newly_visible_skin_seeds_prev_buffer_without_overwriting_existing_skins() {
+        let mut world = World::new();
+        let mut bindposes = Assets::<SkinnedMeshInverseBindposes>::default();
+        let mut staging = Vec::new();
+        let mut allocations = SkinAllocations::new();
+        let mut current_gpu = vec![Mat4::ZERO; 16];
+        let mut prev_gpu = vec![Mat4::ZERO; 16];
+
+        // Frame 1: street stand skin is visible.
+        let (street_entity, street_skin) = make_skin(
+            &mut world,
+            &mut bindposes,
+            &[Vec3::new(1.0, 2.0, 3.0), Vec3::new(4.0, 5.0, 6.0)],
+        );
+        {
+            let mut joints_query = world.query::<&GlobalTransform>();
+            let joints = joints_query.query(&world);
+            add_skin_to(
+                street_entity,
+                &street_skin,
+                &mut staging,
+                &mut allocations,
+                &bindposes,
+                &joints,
+            );
+        }
+        upload_frame(&staging, &mut allocations, &mut current_gpu, &mut prev_gpu);
+
+        let street_offset = allocations.skin_uniform_info[&street_entity].offset() as usize;
+        let street_frame1 = [
+            Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0)),
+            Mat4::from_translation(Vec3::new(4.0, 5.0, 6.0)),
+        ];
+        assert_eq!(&current_gpu[street_offset..street_offset + 2], &street_frame1);
+        assert_eq!(&prev_gpu[street_offset..street_offset + 2], &street_frame1);
+
+        // Frame 2: street skin moves, and close stand skin becomes visible for the first time.
+        let street_frame2 = [
+            Mat4::from_translation(Vec3::new(1.5, 2.0, 3.0)),
+            Mat4::from_translation(Vec3::new(4.5, 5.0, 6.0)),
+        ];
+        staging[street_offset..street_offset + 2].copy_from_slice(&street_frame2);
+
+        let (close_entity, close_skin) = make_skin(
+            &mut world,
+            &mut bindposes,
+            &[
+                Vec3::new(10.0, 0.0, 0.0),
+                Vec3::new(11.0, 0.0, 0.0),
+                Vec3::new(12.0, 0.0, 0.0),
+            ],
+        );
+        {
+            let mut joints_query = world.query::<&GlobalTransform>();
+            let joints = joints_query.query(&world);
+            add_skin_to(
+                close_entity,
+                &close_skin,
+                &mut staging,
+                &mut allocations,
+                &bindposes,
+                &joints,
+            );
+        }
+        upload_frame(&staging, &mut allocations, &mut current_gpu, &mut prev_gpu);
+
+        let close_offset = allocations.skin_uniform_info[&close_entity].offset() as usize;
+        let close_frame2 = [
+            Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)),
+            Mat4::from_translation(Vec3::new(11.0, 0.0, 0.0)),
+            Mat4::from_translation(Vec3::new(12.0, 0.0, 0.0)),
+        ];
+        // Newly visible close skin has valid current joints in `prev_gpu` (not zeros).
+        assert_eq!(&current_gpu[close_offset..close_offset + 3], &close_frame2);
+        assert_eq!(&prev_gpu[close_offset..close_offset + 3], &close_frame2);
+        // Existing street skin keeps its true frame 1 joints in `prev_gpu`.
+        assert_eq!(&current_gpu[street_offset..street_offset + 2], &street_frame2);
+        assert_eq!(&prev_gpu[street_offset..street_offset + 2], &street_frame1);
+
+        // Frame 3: no newly added skins, so no `prev_buffer` seed ranges are emitted.
+        assert!(allocations.take_prev_seed_ranges(staging.len()).is_empty());
+    }
+
+    #[test]
+    fn reused_allocation_overwrites_stale_matrices_in_prev_buffer() {
+        let mut world = World::new();
+        let mut bindposes = Assets::<SkinnedMeshInverseBindposes>::default();
+        let mut staging = Vec::new();
+        let mut allocations = SkinAllocations::new();
+        let mut current_gpu = vec![Mat4::ZERO; 16];
+        let mut prev_gpu = vec![Mat4::ZERO; 16];
+
+        let (old_entity, old_skin) = make_skin(
+            &mut world,
+            &mut bindposes,
+            &[Vec3::new(99.0, 0.0, 0.0), Vec3::new(98.0, 0.0, 0.0)],
+        );
+        {
+            let mut joints_query = world.query::<&GlobalTransform>();
+            let joints = joints_query.query(&world);
+            add_skin_to(
+                old_entity,
+                &old_skin,
+                &mut staging,
+                &mut allocations,
+                &bindposes,
+                &joints,
+            );
+        }
+        let old_offset = allocations.skin_uniform_info[&old_entity].offset() as usize;
+        upload_frame(&staging, &mut allocations, &mut current_gpu, &mut prev_gpu);
+
+        // Remove old skin and add a new skin that reuses its freed allocation.
+        remove_skin_from(&mut allocations, old_entity);
+        let (new_entity, new_skin) = make_skin(
+            &mut world,
+            &mut bindposes,
+            &[Vec3::new(2.0, 3.0, 4.0), Vec3::new(5.0, 6.0, 7.0)],
+        );
+        {
+            let mut joints_query = world.query::<&GlobalTransform>();
+            let joints = joints_query.query(&world);
+            add_skin_to(
+                new_entity,
+                &new_skin,
+                &mut staging,
+                &mut allocations,
+                &bindposes,
+                &joints,
+            );
+        }
+        let new_offset = allocations.skin_uniform_info[&new_entity].offset() as usize;
+        assert_eq!(new_offset, old_offset, "allocator reuses freed slot");
+
+        upload_frame(&staging, &mut allocations, &mut current_gpu, &mut prev_gpu);
+
+        let expected = [
+            Mat4::from_translation(Vec3::new(2.0, 3.0, 4.0)),
+            Mat4::from_translation(Vec3::new(5.0, 6.0, 7.0)),
+        ];
+        assert_eq!(&prev_gpu[new_offset..new_offset + 2], &expected);
+        assert_eq!(&current_gpu[new_offset..new_offset + 2], &expected);
+    }
+
+    #[test]
+    fn removed_skin_before_upload_is_not_seeded() {
+        let mut world = World::new();
+        let mut bindposes = Assets::<SkinnedMeshInverseBindposes>::default();
+        let mut staging = Vec::new();
+        let mut allocations = SkinAllocations::new();
+
+        let (entity, skin) = make_skin(&mut world, &mut bindposes, &[Vec3::ONE]);
+        {
+            let mut joints_query = world.query::<&GlobalTransform>();
+            let joints = joints_query.query(&world);
+            add_skin_to(
+                entity,
+                &skin,
+                &mut staging,
+                &mut allocations,
+                &bindposes,
+                &joints,
+            );
+        }
+        remove_skin_from(&mut allocations, entity);
+        assert!(allocations.take_prev_seed_ranges(staging.len()).is_empty());
     }
 }

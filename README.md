@@ -34,6 +34,7 @@ All patches are marked with `// BlissaDrift:` in the source.
   - Re-export `wgpu` timestamp query types (`QuerySet`, `QuerySetDescriptor`, `QueryType`, `ComputePassTimestampWrites`).
   - Single-thread `check_entities_needing_specialization` and `calculate_bounds` to avoid task-pool contention when few entities change.
   - Clean up `AutoExposure` buffers using render-world camera IDs.
+  - Seed `SkinUniforms::prev_buffer` in `prepare_skins` for newly visible or reallocated skins so first-frame motion vectors do not sample zeros or stale joint matrices.
 - **Audio (`bevy_audio`):**
   - Feedback delay network room reverb bus (`RoomAcoustics`, `Reverb`) on the mixer.
   - Deterministic per-frame audio mixing (`frame_audio.rs`) for synchronized video capture.
