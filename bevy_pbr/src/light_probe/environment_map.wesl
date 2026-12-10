@@ -84,6 +84,20 @@ fn compute_cubemap_sample_dir(
         sample_dir = (light_from_world * vec4(world_ray_direction, 0.0)).xyz;
     }
 
+    // BlissaDrift: `light_from_world` holds `S^-1 * R^T * T^-1`, so its row lengths equal `1 / scale`.
+    // Dividing `sample_dir` by `inv_scale` removes the probe box's non-uniform scale (otherwise a wide,
+    // low room like a 64 x 3.65 x 35 m garage stretches cubemap lookups 17.5x vertically, crushing the
+    // entire horizon into a sharp band across curved surfaces such as faces).
+    let inv_scale = max(
+        vec3(
+            length(vec3(light_from_world[0].x, light_from_world[1].x, light_from_world[2].x)),
+            length(vec3(light_from_world[0].y, light_from_world[1].y, light_from_world[2].y)),
+            length(vec3(light_from_world[0].z, light_from_world[1].z, light_from_world[2].z)),
+        ),
+        vec3(1e-6),
+    );
+    sample_dir = sample_dir / inv_scale;
+
     // Rotating the world space ray direction by the environment map light view rotation,
     // it is equivalent to rotating the environment cubemap itself.
     sample_dir = quat_rotate(view_rotation, sample_dir);
