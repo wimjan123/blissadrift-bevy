@@ -93,6 +93,43 @@ fn generate_radiance_map(@builtin(global_invocation_id) global_id: vec3u) {
     // For higher roughness values, use importance sampling
     let sample_count = constants.sample_count;
 
+    // BlissaDrift: softly compress extreme HDR emitter spikes (such as 4096 cd/m² TL tubes or
+    // un-veiled outdoor doorways inside indoor probes) on rough specular mips (perceptual_roughness
+    // > 0.15), while keeping mirror/glossy mips (<= 0.15: puddles, car clearcoat, glass) full HDR.
+    // The reference level is the mean luminance of the 4 darkest cubemap faces at the coarsest mip,
+    // making the knee scale-invariant across normalized indoor probes and physical outdoor skyboxes.
+    let rough_t = smoothstep(0.15, 0.55, perceptual_roughness);
+    var max_luma = 1e30;
+    if (rough_t > 0.0) {
+        let last_mip = f32(textureNumLevels(input_texture) - 1u);
+        let luma_w = vec3f(0.2126, 0.7152, 0.0722);
+        var face_luma = array<f32, 6>(
+            dot(textureSampleLevel(input_texture, input_sampler, vec2f(0.5), 0u, last_mip).rgb, luma_w),
+            dot(textureSampleLevel(input_texture, input_sampler, vec2f(0.5), 1u, last_mip).rgb, luma_w),
+            dot(textureSampleLevel(input_texture, input_sampler, vec2f(0.5), 2u, last_mip).rgb, luma_w),
+            dot(textureSampleLevel(input_texture, input_sampler, vec2f(0.5), 3u, last_mip).rgb, luma_w),
+            dot(textureSampleLevel(input_texture, input_sampler, vec2f(0.5), 4u, last_mip).rgb, luma_w),
+            dot(textureSampleLevel(input_texture, input_sampler, vec2f(0.5), 5u, last_mip).rgb, luma_w),
+        );
+        var sum_all = 0.0;
+        var m1 = 0.0;
+        for (var f = 0u; f < 6u; f++) {
+            sum_all += face_luma[f];
+            m1 = max(m1, face_luma[f]);
+        }
+        var m2 = 0.0;
+        var skipped = false;
+        for (var f = 0u; f < 6u; f++) {
+            if (!skipped && face_luma[f] == m1) {
+                skipped = true;
+            } else {
+                m2 = max(m2, face_luma[f]);
+            }
+        }
+        let env_ref = max((sum_all - m1 - m2) * 0.25, 1e-5);
+        max_luma = env_ref * mix(24.0, 1.5, rough_t);
+    }
+
     for (var i = 0u; i < sample_count; i++) {
         // Get sample coordinates from Hammersley sequence with blue noise offset
         var xi = hammersley_2d(i, sample_count);
@@ -125,6 +162,15 @@ fn generate_radiance_map(@builtin(global_invocation_id) global_id: vec3u) {
 
             // Sample environment map with the light direction
             var sample_color = sample_environment(light_dir, source_mip).rgb;
+
+            if (rough_t > 0.0) {
+                let luma = dot(sample_color, vec3f(0.2126, 0.7152, 0.0722));
+                if (luma > max_luma) {
+                    let excess = luma - max_luma;
+                    let compressed = max_luma + (excess * max_luma) / (excess + max_luma);
+                    sample_color *= compressed / luma;
+                }
+            }
 
             // Accumulate weighted sample, including geometric term
             radiance += sample_color * NdotL * G;
